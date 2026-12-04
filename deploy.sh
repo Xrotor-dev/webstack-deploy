@@ -36,6 +36,7 @@ SWAP_SIZE="${SWAP_SIZE:-}"
 SWAPFILE="${SWAPFILE:-/swapfile}"
 SWAPPINESS="${SWAPPINESS:-10}"
 SSH_PORT="${SSH_PORT:-}"
+SSH_PUBKEY="${SSH_PUBKEY:-}"
 ENABLE_FAIL2BAN="${ENABLE_FAIL2BAN:-}"
 FAIL2BAN_IGNOREIP="${FAIL2BAN_IGNOREIP:-}"
 WWW_SHORTCUT="${WWW_SHORTCUT:-1}"
@@ -67,12 +68,18 @@ NGINX_LOG_DIR="/var/log/nginx"
 LE_DIR="/etc/letsencrypt"
 LE_LOG="/var/log/letsencrypt/letsencrypt.log"
 F2B_JAIL_FILE="/etc/fail2ban/jail.d/99-webstack.local"
+F2B_MAIN_FILE="/etc/fail2ban/fail2ban.d/99-webstack.local"
 F2B_FILTER_DIR="/etc/fail2ban/filter.d"
 SYSCTL_SWAP_FILE="/etc/sysctl.d/99-webstack-swap.conf"
 SSHD_CONFIG="/etc/ssh/sshd_config"
 SSHD_CONFIG_DIR="/etc/ssh/sshd_config.d"
 SSHD_PORT_FILE="${SSHD_CONFIG_DIR}/00-webstack-port.conf"
+SSHD_AUTH_FILE="${SSHD_CONFIG_DIR}/00-webstack-auth.conf"
 SSHD_RUN_DIR="/run/sshd"
+ROOT_SSH_DIR="/root/.ssh"
+AUTHORIZED_KEYS="${ROOT_SSH_DIR}/authorized_keys"
+# 服务器生成的私钥：供用户下载，验证成功或放弃后立即删除
+SERVER_KEY="/root/webstack_ed25519"
 FSTAB_FILE="/etc/fstab"
 PHP_ETC_DIR="/etc/php"
 APT_SOURCES_LIST="/etc/apt/sources.list"
@@ -104,6 +111,10 @@ SSH_PORTS="22"
 CURRENT_SSH_PORT="22"
 SSH_PORT_CHANGED=0
 SSH_OLD_PORT=""
+SSH_AUTH_MODE="unknown"
+SSH_AUTH_METHODS=""
+CLIENT_IP=""
+SERVER_IP=""
 HAS_IPV6=0
 NGINX_VERSION="0"
 
@@ -115,6 +126,25 @@ SWAP_MB=0
 SWAP_NOTE=""
 RECOMMENDED_SWAP_MB=0
 WANT_FIRST_SITE=0
+
+# SSH 密钥登录
+SSH_LOGIN_CHOICE=""
+KEY_ACTION="none"
+KEY_SOURCE=""
+KEY_ALIAS=""
+KEY_FP=""
+KEY_DESC=""
+LOCAL_KEY_FILE=""
+KEY_ADDED_LINE=""
+KEY_PENDING=0
+KEY_AUTH_SAVED=0
+KEY_AUTH_CHANGED=0
+KEY_AUTH_BACKUP=""
+KEY_JOURNAL_CURSOR=""
+KEY_JOURNAL_SINCE=""
+KEY_RESULT=""
+KEY_VERIFY_UNKNOWN=0
+F2B_EXTRA_IGNORE=""
 
 SITE_CONF=""
 SITE_LINK=""
@@ -236,6 +266,23 @@ on_interrupt() {
   printf '\n' >&2
   warn "操作已中断。"
   exit 130
+}
+
+# SSH 连接断开后终端已不可用：丢弃输出后退出（退出时仍会还原未完成的密钥登录设置）
+on_hangup() {
+  exec >/dev/null 2>&1
+  exit 129
+}
+
+# 无论正常结束、出错、Ctrl+C 还是断线，未完成的密钥登录设置都会在这里还原
+on_exit() {
+  local code=$?
+  set +e
+  trap - ERR
+  if [[ "$KEY_PENDING" == 1 ]]; then
+    key_rollback
+  fi
+  exit "$code"
 }
 
 # ---------------------------------------------------------------------------
@@ -550,6 +597,70 @@ validate_ssh_port() {
   printf -v "$__var" '%s' "$__port"
 }
 
+# 只接受 .pub 文件中的单行公钥（不带 command= 等选项），拒绝私钥、DSA 和不足 2048 位的 RSA
+validate_pubkey() {
+  local __var="$1" __k __info __bits
+  local __re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]+={0,3}([[:space:]]+[^[:cntrl:]]*)?$'
+  __k="${!1:-}"
+  __k="${__k//$'\r'/}"
+  __k="$(trim "$__k")"
+  if [[ -z "$__k" ]]; then
+    VALIDATION_ERROR="公钥不能为空。"
+    return 1
+  fi
+  if [[ "$__k" == *"PRIVATE KEY"* ]]; then
+    VALIDATION_ERROR="粘贴的是私钥。请粘贴 .pub 文件中的公钥，私钥不要发给任何人。"
+    return 1
+  fi
+  if [[ ! "$__k" =~ $__re ]]; then
+    VALIDATION_ERROR="公钥格式不正确：应为 .pub 文件中的一整行，以 ssh-ed25519、ssh-rsa 或 ecdsa-sha2- 开头。"
+    return 1
+  fi
+  __info="$(pubkey_fingerprint_line "$__k")"
+  if [[ -z "$__info" ]]; then
+    VALIDATION_ERROR="公钥无效，请确认完整复制了 .pub 文件的整行内容。"
+    return 1
+  fi
+  __bits="${__info%% *}"
+  if [[ "$__k" == ssh-rsa[[:space:]]* && "$__bits" =~ ^[0-9]+$ ]] && (( __bits < 2048 )); then
+    VALIDATION_ERROR="RSA 密钥只有 ${__bits} 位，至少需要 2048 位（推荐使用 ed25519）。"
+    return 1
+  fi
+  printf -v "$__var" '%s' "$__k"
+}
+
+validate_key_alias() {
+  local __var="$1" __a
+  __a="$(trim "${!1:-}")"
+  if [[ ! "$__a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]]; then
+    VALIDATION_ERROR="名称只能包含字母、数字和 . _ -，并以字母或数字开头：${!1}"
+    return 1
+  fi
+  printf -v "$__var" '%s' "$__a"
+}
+
+validate_key_source() {
+  local __var="$1" __s
+  __s="$(trim "${!1:-}")"
+  case "${__s,,}" in
+    1|gen) __s=gen ;;
+    2|paste) __s=paste ;;
+    *) VALIDATION_ERROR="请输入 1 或 2。"; return 1 ;;
+  esac
+  printf -v "$__var" '%s' "$__s"
+}
+
+validate_login_choice() {
+  local __var="$1" __s
+  __s="$(trim "${!1:-}")"
+  case "${__s,,}" in
+    1|key) __s=key ;;
+    2|keep) __s=keep ;;
+    *) VALIDATION_ERROR="请输入 1 或 2。"; return 1 ;;
+  esac
+  printf -v "$__var" '%s' "$__s"
+}
+
 # ---------------------------------------------------------------------------
 # 环境检查
 # ---------------------------------------------------------------------------
@@ -624,6 +735,8 @@ preflight() {
   check_os
   detect_hardware
   detect_ssh_ports
+  detect_ssh_auth
+  detect_client_ip
   detect_ipv6
   if is_initialized; then
     load_config
@@ -1033,6 +1146,16 @@ restart_ssh() {
   return 1
 }
 
+# 确保主配置在开头读取 sshd_config.d 目录（sshd 以首次出现的设置为准）
+ensure_sshd_include() {
+  if awk -v dir="${SSHD_CONFIG_DIR}/" '$1 == "Include" && index($0, dir) {found = 1} END {exit !found}' "$SSHD_CONFIG"; then
+    return 0
+  fi
+  install -d -m 0700 "$BACKUP_DIR"
+  cp -p "$SSHD_CONFIG" "${BACKUP_DIR}/sshd_config.$(date +%Y%m%d-%H%M%S)"
+  sed -i "1i Include ${SSHD_CONFIG_DIR}/*.conf" "$SSHD_CONFIG"
+}
+
 restore_sshd_config() {
   # restore_sshd_config <临时备份目录>
   cp -p "$1/sshd_config" "$SSHD_CONFIG"
@@ -1057,10 +1180,7 @@ change_ssh_port() {
     cp -p "$SSHD_PORT_FILE" "${tmp}/port.conf"
   fi
 
-  # 确保主配置会读取 sshd_config.d 目录
-  if ! awk -v dir="${SSHD_CONFIG_DIR}/" '$1 == "Include" && index($0, dir) {found = 1} END {exit !found}' "$SSHD_CONFIG"; then
-    sed -i "1i Include ${SSHD_CONFIG_DIR}/*.conf" "$SSHD_CONFIG"
-  fi
+  ensure_sshd_include
   # Port 可以写多次且同时生效，所以要注释掉主配置中原有的 Port
   sed -Ei 's/^([[:space:]]*)([Pp][Oo][Rr][Tt][[:space:]])/\1# \2/' "$SSHD_CONFIG"
   printf '# 由 webstack-deploy 管理：SSH 端口\nPort %s\n' "$new" | write_file "$SSHD_PORT_FILE"
@@ -1092,17 +1212,17 @@ change_ssh_port() {
 }
 
 print_ssh_port_notice() {
-  local ip
   if [[ -z "$SSH_OLD_PORT" ]]; then
     return 0
   fi
-  ip="$(detect_public_ip 4)"
-  if [[ -z "$ip" ]]; then
-    ip="$(hostname -I 2>/dev/null | awk '{print $1}')" || ip=""
-  fi
+  resolve_server_ip
   printf '\n'
   warn "SSH 端口已从 ${SSH_OLD_PORT} 改为 ${SSH_PORT}。"
-  printf '  1. 请不要关闭当前窗口，先打开一个新窗口测试登录：ssh -p %s root@%s\n' "$SSH_PORT" "${ip:-服务器IP}"
+  if [[ "$KEY_RESULT" == done ]]; then
+    printf '  1. 新端口已通过密钥登录测试。\n'
+  else
+    printf '  1. 请不要关闭当前窗口，先打开一个新窗口测试登录：ssh -p %s root@%s\n' "$SSH_PORT" "${SERVER_IP:-服务器IP}"
+  fi
   printf '  2. 如果服务商启用了安全组或云防火墙，需要放行 TCP %s。\n' "$SSH_PORT"
   if ufw_active; then
     printf '  3. UFW 已放行新端口。确认可以登录后，可以删除旧端口的规则：ufw delete allow %s/tcp\n' "$SSH_OLD_PORT"
@@ -1110,11 +1230,664 @@ print_ssh_port_notice() {
   printf '  如果无法登录：通过服务商控制台的 VNC 登录服务器，删除 %s 后执行 systemctl restart ssh，即可恢复为默认端口 22。\n' "$SSHD_PORT_FILE"
 }
 
+# ---------------------------------------------------------------------------
+# SSH 密钥登录
+#
+# 流程：写入公钥 → 用户在新窗口用密钥登录 → 在系统日志中按指纹确认登录成功
+#       → 关闭密码登录 → 用 sshd -T 和本机连接复查。
+# 关闭密码登录之前任何一步放弃、出错或中断（Ctrl+C、SSH 断开），都恢复到开始前的状态。
+# ---------------------------------------------------------------------------
+# 读取 sshd 对外部来源的 root 登录实际生效的设置（已应用 Match 规则），写入 SSH_AUTH_MODE：
+#   password：root 可以用密码登录   key：root 只能用密钥登录
+#   noroot：禁止 root 登录          unknown：无法读取 sshd 配置
+detect_ssh_auth() {
+  local out permit password kbd
+  SSH_AUTH_MODE="unknown"
+  SSH_AUTH_METHODS=""
+  if ! command -v sshd >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$SSHD_RUN_DIR" 2>/dev/null || true
+  # 198.51.100.1 是文档保留地址，代表任意外部来源；同时提供 laddr、lport，
+  # 否则配置中有 Match LocalAddress / LocalPort 时 sshd -T 会直接报错
+  out="$(sshd -T -C "user=root,host=unknown,addr=198.51.100.1,laddr=0.0.0.0,lport=${CURRENT_SSH_PORT}" 2>/dev/null)" || return 0
+  permit="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$out")"
+  password="$(awk '$1 == "passwordauthentication" {print $2}' <<< "$out")"
+  kbd="$(awk '$1 == "kbdinteractiveauthentication" {print $2}' <<< "$out")"
+  SSH_AUTH_METHODS="$(awk '$1 == "authenticationmethods" {print $2}' <<< "$out")"
+  case "$permit" in
+    '') ;;
+    no) SSH_AUTH_MODE=noroot ;;
+    yes)
+      if [[ "$password" == yes || "$kbd" == yes ]]; then SSH_AUTH_MODE=password; else SSH_AUTH_MODE=key; fi
+      ;;
+    *) SSH_AUTH_MODE=key ;;
+  esac
+}
+
+ssh_auth_label() {
+  case "$SSH_AUTH_MODE" in
+    password) printf '允许 root 密码登录' ;;
+    key) printf '仅密钥登录' ;;
+    noroot) printf '禁止 root 登录' ;;
+    *) printf '未知' ;;
+  esac
+}
+
+# 当前 SSH 会话的客户端 IP：测试密钥期间临时加入 Fail2ban 白名单
+detect_client_ip() {
+  local ip="${SSH_CONNECTION:-${SSH_CLIENT:-}}"
+  ip="${ip%% *}"
+  ip="${ip#::ffff:}"
+  if [[ "$ip" =~ ^[0-9A-Fa-f.:]+$ && "$ip" == *[.:]* ]]; then CLIENT_IP="$ip"; else CLIENT_IP=""; fi
+}
+
+# 服务器公网 IP，用于生成本地执行的命令
+resolve_server_ip() {
+  if [[ -n "$SERVER_IP" ]]; then
+    return 0
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    SERVER_IP="$(detect_public_ip 4)"
+  fi
+  if [[ -z "$SERVER_IP" ]]; then
+    SERVER_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')" || SERVER_IP=""
+  fi
+  if [[ -z "$SERVER_IP" ]]; then
+    SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')" || SERVER_IP=""
+  fi
+}
+
+# scp 的地址中 IPv6 需要加方括号
+scp_host() {
+  if [[ "$1" == *:* ]]; then printf '[%s]' "$1"; else printf '%s' "$1"; fi
+}
+
+# 本地 known_hosts 中的主机记录名：22 端口为 IP，其他端口为 [IP]:端口
+known_host_ref() {
+  if [[ "$2" == 22 ]]; then printf '%s' "$1"; else printf '[%s]:%s' "$1" "$2"; fi
+}
+
+# 脚本能否设置密钥登录；不能时把原因写入 VALIDATION_ERROR
+ssh_key_supported() {
+  if ! command -v sshd >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+    VALIDATION_ERROR="未检测到 OpenSSH 服务端（sshd、ssh-keygen）。"
+    return 1
+  fi
+  case "$SSH_AUTH_MODE" in
+    noroot)
+      VALIDATION_ERROR="sshd 禁止 root 登录（PermitRootLogin no），本功能只配置 root 的密钥登录。"
+      return 1
+      ;;
+    unknown)
+      VALIDATION_ERROR="无法读取 SSH 配置（sshd -T 执行失败），请先运行 sshd -t 检查。"
+      return 1
+      ;;
+  esac
+  if [[ -n "$SSH_AUTH_METHODS" && "$SSH_AUTH_METHODS" != any ]]; then
+    VALIDATION_ERROR="sshd 设置了 AuthenticationMethods ${SSH_AUTH_METHODS}，为避免无法登录，脚本不修改登录方式。"
+    return 1
+  fi
+}
+
+# 输出 ssh-keygen -l 的结果：位数 指纹 注释 (类型)
+pubkey_fingerprint_line() {
+  local tmp out
+  tmp="$(mktemp)"
+  printf '%s\n' "$1" > "$tmp"
+  out="$(ssh-keygen -l -f "$tmp" 2>/dev/null)" || out=""
+  rm -f "$tmp"
+  printf '%s' "$out"
+}
+
+set_key_info() {
+  local info
+  info="$(pubkey_fingerprint_line "$1")"
+  KEY_FP="$(awk '{print $2}' <<< "$info")"
+  KEY_DESC="$(awk '{t = $NF; gsub(/[()]/, "", t); print t, $2}' <<< "$info")"
+}
+
+# 判断 authorized_keys 中是否已有同一把密钥（按密钥数据比较，忽略注释和选项）
+authorized_key_present() {
+  local blob
+  blob="$(awk '{print $2}' <<< "$1")"
+  [[ -f "$AUTHORIZED_KEYS" ]] || return 1
+  awk -v b="$blob" '{for (i = 1; i <= NF; i++) if ($i == b) found = 1} END {exit !found}' "$AUTHORIZED_KEYS"
+}
+
+# 写入公钥并修正权限（sshd 的 StrictModes 要求）；本次新写入的行记录到 KEY_ADDED_LINE，放弃时移除
+install_authorized_key() {
+  local key="$1"
+  install -d -m 0700 "$ROOT_SSH_DIR"
+  chown root:root "$ROOT_SSH_DIR"
+  chmod 0700 "$ROOT_SSH_DIR"
+  if [[ ! -f "$AUTHORIZED_KEYS" ]]; then
+    install -m 0600 /dev/null "$AUTHORIZED_KEYS"
+  fi
+  chown root:root "$AUTHORIZED_KEYS"
+  chmod 0600 "$AUTHORIZED_KEYS"
+  if authorized_key_present "$key"; then
+    return 0
+  fi
+  if [[ -s "$AUTHORIZED_KEYS" && -n "$(tail -c 1 "$AUTHORIZED_KEYS")" ]]; then
+    printf '\n' >> "$AUTHORIZED_KEYS"
+  fi
+  printf '%s\n' "$key" >> "$AUTHORIZED_KEYS"
+  KEY_ADDED_LINE="$key"
+}
+
+remove_authorized_key_line() {
+  local tmp
+  if [[ -z "$1" || ! -f "$AUTHORIZED_KEYS" ]]; then
+    return 0
+  fi
+  tmp="$(mktemp)"
+  grep -vxF -- "$1" "$AUTHORIZED_KEYS" > "$tmp" || true
+  cat "$tmp" > "$AUTHORIZED_KEYS"
+  rm -f "$tmp"
+}
+
+remove_server_key() {
+  if [[ -f "$SERVER_KEY" ]]; then
+    shred -u "$SERVER_KEY" 2>/dev/null || rm -f "$SERVER_KEY"
+  fi
+  rm -f "${SERVER_KEY}.pub"
+}
+
+# 上次运行被强制终止（例如断电）时可能遗留服务器生成的私钥：删除私钥；
+# 仍允许密码登录时，同时移除对应的公钥（它从未通过验证，移除不会影响登录）
+cleanup_stale_server_key() {
+  if [[ ! -e "$SERVER_KEY" && ! -e "${SERVER_KEY}.pub" ]]; then
+    return 0
+  fi
+  if [[ -f "${SERVER_KEY}.pub" && "$SSH_AUTH_MODE" == password ]]; then
+    remove_authorized_key_line "$(cat "${SERVER_KEY}.pub")"
+  fi
+  remove_server_key
+  warn "已清理上次未完成的密钥设置遗留的私钥：${SERVER_KEY}"
+}
+
+render_auth_conf() {
+  case "$1" in
+    key)
+      cat <<'EOF'
+# 由 webstack-deploy 管理：只允许密钥登录（root 密码仍可用于服务商控制台的 VNC 登录）
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+EOF
+      ;;
+    password)
+      cat <<'EOF'
+# 由 webstack-deploy 管理：临时允许 root 密码登录，用于下载服务器生成的私钥
+PermitRootLogin yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+EOF
+      ;;
+  esac
+}
+
+# 写入登录方式并重启 SSH（已建立的连接不受影响）。失败返回 1，由 key_rollback 还原
+apply_ssh_auth() {
+  local mode="$1"
+  KEY_AUTH_CHANGED=1
+  install -d -m 0755 "$SSHD_RUN_DIR" "$SSHD_CONFIG_DIR"
+  ensure_sshd_include
+  render_auth_conf "$mode" | write_file "$SSHD_AUTH_FILE"
+  if ! sshd -t >/dev/null 2>&1; then
+    warn "新的 SSH 配置没有通过检查（sshd -t）。"
+    return 1
+  fi
+  detect_ssh_auth
+  if [[ "$SSH_AUTH_MODE" != "$mode" ]]; then
+    warn "SSH 登录设置没有生效（当前：$(ssh_auth_label)），可能被 ${SSHD_CONFIG} 中 Include 之前的设置或 Match 规则覆盖。"
+    return 1
+  fi
+  if ! restart_ssh "$CURRENT_SSH_PORT"; then
+    warn "SSH 重启后没有在端口 ${CURRENT_SSH_PORT} 上监听。"
+    return 1
+  fi
+}
+
+save_ssh_auth() {
+  KEY_AUTH_BACKUP=""
+  if [[ -f "$SSHD_AUTH_FILE" ]]; then
+    KEY_AUTH_BACKUP="$(mktemp)"
+    cp -p "$SSHD_AUTH_FILE" "$KEY_AUTH_BACKUP"
+  fi
+  KEY_AUTH_SAVED=1
+  KEY_AUTH_CHANGED=0
+}
+
+discard_ssh_auth_backup() {
+  if [[ -n "$KEY_AUTH_BACKUP" ]]; then
+    rm -f "$KEY_AUTH_BACKUP"
+  fi
+  KEY_AUTH_BACKUP=""
+  KEY_AUTH_SAVED=0
+  KEY_AUTH_CHANGED=0
+}
+
+restore_ssh_auth() {
+  if [[ "$KEY_AUTH_SAVED" == 1 && "$KEY_AUTH_CHANGED" == 1 ]]; then
+    if [[ -n "$KEY_AUTH_BACKUP" ]]; then
+      cp -p "$KEY_AUTH_BACKUP" "$SSHD_AUTH_FILE" || true
+    else
+      rm -f "$SSHD_AUTH_FILE"
+    fi
+    if ! { sshd -t >/dev/null 2>&1 && restart_ssh "$CURRENT_SSH_PORT"; }; then
+      warn "恢复 SSH 配置后服务异常。请不要关闭当前窗口，并检查：sshd -t && systemctl status ssh"
+    fi
+  fi
+  discard_ssh_auth_backup
+  detect_ssh_auth
+}
+
+# 记录系统日志的当前位置，之后只在新产生的日志中查找登录记录
+journal_cursor() {
+  local out
+  out="$(journalctl -q -n 1 -o export 2>/dev/null)" || out=""
+  awk '/^__CURSOR=/ {sub(/^__CURSOR=/, ""); print; exit}' <<< "$out"
+}
+
+# 系统日志中是否有 root 使用该密钥（按指纹）登录成功的记录
+key_login_seen() {
+  local log
+  if [[ -n "$KEY_JOURNAL_CURSOR" ]]; then
+    log="$(journalctl -q --after-cursor="$KEY_JOURNAL_CURSOR" -o cat 2>/dev/null)" || log=""
+  else
+    log="$(journalctl -q --since "$KEY_JOURNAL_SINCE" -o cat 2>/dev/null)" || log=""
+  fi
+  awk -v fp="$KEY_FP" 'index($0, "Accepted publickey for root ") && index($0, fp) {found = 1} END {exit !found}' <<< "$log"
+}
+
+# 从本机连接 SSH，查看服务器对 root 提供的认证方式。返回 0：只接受密钥；1：仍接受密码；2：无法判断
+check_password_offered() {
+  local out methods re='Permission denied \(([^)]*)\)'
+  if ! command -v ssh >/dev/null 2>&1; then
+    return 2
+  fi
+  out="$(ssh -F /dev/null -o BatchMode=yes -o PubkeyAuthentication=no -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
+    -p "$CURRENT_SSH_PORT" root@127.0.0.1 true 2>&1)" || true
+  [[ "$out" =~ $re ]] || return 2
+  methods="${BASH_REMATCH[1]}"
+  if [[ "$methods" == *password* || "$methods" == *keyboard-interactive* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# 交互收集：密钥来源、公钥、本地名称
+collect_key_details() {
+  local default_source=1 default_alias
+  if [[ -n "$SSH_PUBKEY" ]]; then
+    KEY_SOURCE=paste
+  else
+    # 已是仅密钥登录时，服务器生成的私钥需要临时开启密码登录才能下载，默认改为粘贴公钥
+    if [[ "$SSH_AUTH_MODE" == key ]]; then default_source=2; fi
+    printf '\n  密钥来源：\n'
+    printf '    1) 服务器生成（推荐新手）：稍后用一条命令把私钥下载到本地\n'
+    printf '    2) 已有密钥：粘贴本地 .pub 文件的内容（私钥不经过服务器）\n'
+    resolve_value KEY_SOURCE "请选择密钥来源" "$default_source" validate_key_source
+    if [[ "$KEY_SOURCE" == paste ]]; then
+      printf '  查看本地公钥：Windows PowerShell 执行 type $env:USERPROFILE\\.ssh\\id_ed25519.pub；macOS / Linux 执行 cat ~/.ssh/id_ed25519.pub\n'
+      resolve_value SSH_PUBKEY "粘贴公钥（整行）" "" validate_pubkey
+    fi
+  fi
+  if [[ "$KEY_SOURCE" == paste ]]; then
+    set_key_info "$SSH_PUBKEY"
+    info "公钥有效：${KEY_DESC}"
+  fi
+
+  # 本地名称用作 SSH 别名和私钥文件名；默认取服务器 IP，管理多台服务器时不会重名
+  resolve_server_ip
+  default_alias="$(printf '%s' "$SERVER_IP" | tr -c 'A-Za-z0-9' '_')"
+  default_alias="${default_alias:-server}"
+  resolve_value KEY_ALIAS "本地名称（用于 ssh 别名，例如 ssh ${default_alias}）" "$default_alias" validate_key_alias
+
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    LOCAL_KEY_FILE="${KEY_ALIAS}-ed25519"
+  else
+    case "$(awk '{print $1}' <<< "$SSH_PUBKEY")" in
+      ssh-rsa) LOCAL_KEY_FILE="id_rsa" ;;
+      ecdsa-sha2-*) LOCAL_KEY_FILE="id_ecdsa" ;;
+      sk-ssh-ed25519@openssh.com) LOCAL_KEY_FILE="id_ed25519_sk" ;;
+      sk-ecdsa-sha2-*) LOCAL_KEY_FILE="id_ecdsa_sk" ;;
+      *) LOCAL_KEY_FILE="id_ed25519" ;;
+    esac
+  fi
+}
+
+# 初始化时询问登录方式。非交互模式下只会写入 SSH_PUBKEY，不会关闭密码登录
+collect_ssh_login() {
+  KEY_ACTION=none
+  if [[ -n "$SSH_PUBKEY" ]]; then
+    validate_pubkey SSH_PUBKEY || die "SSH_PUBKEY：${VALIDATION_ERROR}"
+  fi
+  if ! ssh_key_supported; then
+    if [[ -n "$SSH_PUBKEY" ]] || can_prompt; then
+      warn "${VALIDATION_ERROR}跳过 SSH 登录设置。"
+    fi
+    return 0
+  fi
+  if ! can_prompt || [[ "$SSH_AUTH_MODE" == key ]]; then
+    if [[ -n "$SSH_PUBKEY" ]]; then
+      set_key_info "$SSH_PUBKEY"
+      KEY_ACTION=install
+    fi
+    return 0
+  fi
+  section "SSH 登录"
+  kv "当前" "$(ssh_auth_label)"
+  printf '  1) 密钥登录（推荐）：先验证密钥可以登录，再关闭密码登录\n'
+  printf '  2) 保持现状\n'
+  resolve_value SSH_LOGIN_CHOICE "请选择" "1" validate_login_choice
+  if [[ "$SSH_LOGIN_CHOICE" == key ]]; then
+    collect_key_details
+    KEY_ACTION=setup
+  elif [[ -n "$SSH_PUBKEY" ]]; then
+    set_key_info "$SSH_PUBKEY"
+    KEY_ACTION=install
+  fi
+}
+
+ssh_login_plan_label() {
+  case "$KEY_ACTION" in
+    setup)
+      if [[ "$KEY_SOURCE" == gen ]]; then
+        printf '密钥登录（服务器生成密钥），验证后关闭密码登录'
+        if [[ "$SSH_AUTH_MODE" == key ]]; then printf '；下载私钥期间临时允许 root 密码登录'; fi
+      else
+        printf '密钥登录（%s），验证后关闭密码登录' "$KEY_DESC"
+      fi
+      ;;
+    install) printf '%s（不变），添加公钥 %s' "$(ssh_auth_label)" "$KEY_DESC" ;;
+    *) printf '%s（不变）' "$(ssh_auth_label)" ;;
+  esac
+}
+
+print_cmd() {
+  printf '      %s\n' "$1"
+}
+
+# 在本地执行的私钥下载与登录测试命令
+print_key_test_steps() {
+  local ip="${SERVER_IP:-服务器IP}" port="$CURRENT_SSH_PORT"
+  local win_dir='$env:USERPROFILE\.ssh'
+  local win_key="${win_dir}\\${LOCAL_KEY_FILE}"
+  local unix_key="~/.ssh/${LOCAL_KEY_FILE}"
+  local remote
+  # accept-new：首次连接自动记录服务器指纹；指纹变化时仍会拒绝连接
+  local hk="-o StrictHostKeyChecking=accept-new"
+  local test_opts="-o IdentitiesOnly=yes -o PreferredAuthentications=publickey ${hk}"
+  local login="-p ${port} root@${ip}"
+  remote="root@$(scp_host "$ip"):${SERVER_KEY}"
+
+  printf '\n%s\n\n' "$(paint "$COLOR_OUT" '1' '在本地电脑上打开一个新的终端窗口，执行下面的命令（不要关闭当前窗口）：')"
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    printf '■ Windows（PowerShell）\n'
+    printf '  ① 下载私钥：输入服务器的 root 密码（输入时不显示），按回车\n'
+    print_cmd "New-Item -ItemType Directory -Force \"${win_dir}\" | Out-Null"
+    print_cmd "scp -P ${port} ${hk} -o PreferredAuthentications=password ${remote} \"${win_key}\""
+    printf '  ② 测试密钥登录：应直接登录，不再询问服务器密码\n'
+    print_cmd "ssh -i \"${win_key}\" ${test_opts} ${login}"
+    printf '\n■ macOS / Linux（终端）\n'
+    printf '  ① 下载私钥：输入服务器的 root 密码（输入时不显示），按回车\n'
+    print_cmd "mkdir -p ~/.ssh && scp -P ${port} ${hk} -o PreferredAuthentications=password ${remote} ${unix_key} && chmod 600 ${unix_key}"
+    printf '  ② 测试密钥登录：应直接登录，不再询问服务器密码\n'
+    print_cmd "ssh -i ${unix_key} ${test_opts} ${login}"
+  else
+    printf '■ Windows（PowerShell）\n'
+    print_cmd "ssh -i \"${win_key}\" ${test_opts} ${login}"
+    printf '■ macOS / Linux（终端）\n'
+    print_cmd "ssh -i ${unix_key} ${test_opts} ${login}"
+    printf '\n  - 应直接登录，不再询问服务器密码\n'
+    printf '  - 私钥文件名不是 %s 时，换成实际的文件名\n' "$LOCAL_KEY_FILE"
+    printf '  - 提示 Enter passphrase 时，输入的是本地私钥的保护密码，不是服务器密码\n'
+  fi
+  printf '\n常见问题：\n'
+  printf '  - 提示 REMOTE HOST IDENTIFICATION HAS CHANGED（重装过服务器时常见）：执行下面的命令后重试\n'
+  print_cmd "ssh-keygen -R \"$(known_host_ref "$ip" "$port")\""
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    printf '  - Windows 提示 Permissions ... are too open：执行下面的命令后重试 ②\n'
+    print_cmd "icacls \"${win_key}\" /inheritance:r /grant:r \"\${env:USERNAME}:F\""
+  fi
+  printf '\n登录成功后执行 exit，回到这个窗口继续。\n\n'
+}
+
+# 等待用户测试，并在系统日志中确认。返回 0：可以关闭密码登录；1：放弃
+verify_key_login() {
+  local answer
+  if ! can_prompt; then
+    return 1
+  fi
+  KEY_JOURNAL_CURSOR="$(journal_cursor)"
+  KEY_JOURNAL_SINCE="$(date '+%F %T')"
+  resolve_server_ip
+  print_key_test_steps
+  while true; do
+    ask_yes_no answer "新窗口中是否已用密钥登录成功（没有询问服务器密码）？" n
+    if [[ "$answer" == 1 ]]; then
+      if key_login_seen; then
+        info "已在系统日志中确认该密钥登录成功（${KEY_FP}）。"
+        return 0
+      fi
+      warn "系统日志中没有找到该密钥的登录记录（${KEY_FP}）。请确认测试命令中的私钥文件正确。"
+      ask_yes_no answer "仍要关闭密码登录吗？（不推荐：密钥实际不可用时，只能通过 VNC 恢复）" n
+      if [[ "$answer" == 1 ]]; then
+        return 0
+      fi
+    fi
+    ask_yes_no answer "重新测试？（选 n 放弃，恢复原来的登录方式）" y
+    if [[ "$answer" != 1 ]]; then
+      return 1
+    fi
+  done
+}
+
+# 关闭密码登录并复查。失败返回 1，由 key_rollback 还原
+finish_key_login() {
+  local rc=0
+  if ! apply_ssh_auth key; then
+    return 1
+  fi
+  check_password_offered || rc=$?
+  if [[ "$rc" == 1 ]]; then
+    warn "关闭密码登录后，本机测试显示 SSH 仍接受密码。"
+    return 1
+  fi
+  if [[ "$rc" == 2 ]]; then
+    KEY_VERIFY_UNKNOWN=1
+  fi
+  KEY_PENDING=0
+  KEY_ADDED_LINE=""
+  discard_ssh_auth_backup
+  info "已关闭 SSH 密码登录，只允许密钥登录。"
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    remove_server_key
+    info "已删除服务器上的私钥副本：${SERVER_KEY}"
+  fi
+  F2B_EXTRA_IGNORE=""
+  if [[ "$CFG_FAIL2BAN" == 1 ]]; then
+    apply_fail2ban
+  fi
+}
+
+# 放弃或中断时恢复到开始前的状态（也由 on_exit 调用，因此每一步都不能中途退出）
+key_rollback() {
+  if [[ "$KEY_PENDING" != 1 ]]; then
+    return 0
+  fi
+  KEY_PENDING=0
+  warn "密钥登录没有完成，正在恢复原来的登录方式..."
+  restore_ssh_auth
+  if [[ -n "$KEY_ADDED_LINE" ]]; then
+    remove_authorized_key_line "$KEY_ADDED_LINE" || true
+    KEY_ADDED_LINE=""
+    info "已移除本次添加的公钥。"
+  fi
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    remove_server_key || true
+  fi
+  F2B_EXTRA_IGNORE=""
+  if [[ "$CFG_FAIL2BAN" == 1 ]] && command -v fail2ban-client >/dev/null 2>&1; then
+    if render_fail2ban_config | write_file "$F2B_JAIL_FILE"; then
+      systemctl restart fail2ban >/dev/null 2>&1 || true
+    fi
+  fi
+  info "已恢复原来的登录方式：$(ssh_auth_label)。"
+}
+
+# 非交互模式：只写入 SSH_PUBKEY，不修改登录方式
+install_key_only() {
+  KEY_ADDED_LINE=""
+  install_authorized_key "$SSH_PUBKEY"
+  if [[ -n "$KEY_ADDED_LINE" ]]; then
+    info "已添加公钥（${KEY_DESC}）到 ${AUTHORIZED_KEYS}。"
+  else
+    info "公钥（${KEY_DESC}）已在 ${AUTHORIZED_KEYS} 中。"
+  fi
+  KEY_ADDED_LINE=""
+  KEY_RESULT=installed
+  if [[ "$SSH_AUTH_MODE" == password ]]; then
+    info "密码登录没有修改。验证密钥并关闭密码登录，请在终端中运行：$(command_name) ssh-key"
+  fi
+}
+
+run_ssh_key_setup() {
+  case "$KEY_ACTION" in
+    install) install_key_only; return 0 ;;
+    setup) ;;
+    *) return 0 ;;
+  esac
+  section "设置密钥登录"
+  detect_ssh_auth
+  if ! ssh_key_supported; then
+    warn "${VALIDATION_ERROR}跳过密钥登录设置。"
+    return 0
+  fi
+  cleanup_stale_server_key
+  KEY_PENDING=1
+  KEY_ADDED_LINE=""
+  save_ssh_auth
+
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    ssh-keygen -q -t ed25519 -N '' -C "$KEY_ALIAS" -f "$SERVER_KEY"
+    chmod 0600 "$SERVER_KEY"
+    SSH_PUBKEY="$(cat "${SERVER_KEY}.pub")"
+    set_key_info "$SSH_PUBKEY"
+    info "已生成密钥：${KEY_DESC}"
+  fi
+  install_authorized_key "$SSH_PUBKEY"
+  info "公钥已写入 ${AUTHORIZED_KEYS}，密码登录暂时保持可用。"
+
+  if [[ "$KEY_SOURCE" == gen && "$SSH_AUTH_MODE" != password ]]; then
+    warn "下载私钥需要用 root 密码登录，临时允许 root 密码登录（完成或放弃后自动恢复）。"
+    apply_ssh_auth password || die "无法临时允许密码登录，已放弃设置密钥登录。"
+  fi
+  if [[ "$CFG_FAIL2BAN" == 1 ]]; then
+    F2B_EXTRA_IGNORE="$CLIENT_IP"
+    apply_fail2ban
+    if [[ -n "$CLIENT_IP" ]]; then
+      info "测试期间 Fail2ban 暂不封禁当前 IP（${CLIENT_IP}），完成后恢复。"
+    fi
+  fi
+
+  if verify_key_login && finish_key_login; then
+    KEY_RESULT=done
+  else
+    key_rollback
+    KEY_RESULT=aborted
+  fi
+}
+
+print_key_login_summary() {
+  local block win_key='$env:USERPROFILE\.ssh\'"${LOCAL_KEY_FILE}"
+  if [[ "$KEY_RESULT" != done ]]; then
+    return 0
+  fi
+  block="$(printf 'Host %s\n    HostName %s\n    Port %s\n    User root\n    IdentityFile ~/.ssh/%s\n    IdentitiesOnly yes' \
+    "$KEY_ALIAS" "${SERVER_IP:-服务器IP}" "$CURRENT_SSH_PORT" "$LOCAL_KEY_FILE")"
+  section "SSH 密钥登录"
+  kv "登录方式" "仅密钥；root 密码只用于服务商控制台的 VNC 登录"
+  kv "私钥位置" "Windows：%USERPROFILE%\\.ssh\\${LOCAL_KEY_FILE}；macOS / Linux：~/.ssh/${LOCAL_KEY_FILE}"
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    printf '  服务器上的私钥副本已删除，请自行备份本地私钥。\n'
+  fi
+
+  printf '\n本地 SSH 配置（执行一次，以后用 ssh %s 登录；已有 Host %s 时先删除原来的配置段）：\n' "$KEY_ALIAS" "$KEY_ALIAS"
+  if [[ "$KEY_SOURCE" != gen ]]; then
+    printf '  私钥文件名不是 %s 时，修改 IdentityFile 一行。\n' "$LOCAL_KEY_FILE"
+  fi
+  printf '\n■ Windows（PowerShell）：复制从 @" 到 Add-Content 的整段执行\n'
+  printf '@"\n\n%s\n"@ | Add-Content "$env:USERPROFILE\\.ssh\\config"\n' "$block"
+  printf '\n■ macOS / Linux（终端）：复制从 cat 到 EOF 的整段执行\n'
+  printf "cat >> ~/.ssh/config <<'EOF'\n\n%s\nEOF\n" "$block"
+
+  if [[ "$KEY_SOURCE" == gen ]]; then
+    printf '\n给私钥设置保护密码（可选，设置后每次登录需要输入）：\n'
+    print_cmd "Windows：ssh-keygen -p -f \"${win_key}\""
+    print_cmd "macOS / Linux：ssh-keygen -p -f ~/.ssh/${LOCAL_KEY_FILE}"
+  fi
+  printf '\n私钥丢失时：通过服务商控制台的 VNC 用 root 密码登录，运行 %s ssh-key 重新设置。\n' "$(command_name)"
+  if [[ "$KEY_VERIFY_UNKNOWN" == 1 ]]; then
+    warn "未能自动复查密码登录是否已关闭。请在本地执行下面的命令，应返回 Permission denied (publickey)："
+    print_cmd "ssh -o PubkeyAuthentication=no -p ${CURRENT_SSH_PORT} root@${SERVER_IP:-服务器IP}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Fail2ban
+# ---------------------------------------------------------------------------
+# Fail2ban 时间格式转中文，例如 1h → 1 小时
+human_time() {
+  local n="${1%[smhdw]}"
+  case "${1: -1}" in
+    s) printf '%s 秒' "$n" ;;
+    m) printf '%s 分钟' "$n" ;;
+    h) printf '%s 小时' "$n" ;;
+    d) printf '%s 天' "$n" ;;
+    w) printf '%s 周' "$n" ;;
+    *) printf '%s 秒' "$1" ;;
+  esac
+}
+
+# SSH 的 Fail2ban 规则（maxretry findtime bantime maxtime）：
+# 允许密码登录时用严格规则防止暴力破解；仅密钥登录时只用于拦截扫描
+f2b_ssh_profile() {
+  if [[ "$1" == key ]]; then
+    printf '5 10m 1h 1w'
+  else
+    printf '3 1h 1d 4w'
+  fi
+}
+
+f2b_rule_text() {
+  local maxretry findtime bantime maxtime
+  read -r maxretry findtime bantime maxtime <<< "$(f2b_ssh_profile "$1")"
+  printf '%s内失败 %s 次封禁 %s' "$(human_time "$findtime")" "$maxretry" "$(human_time "$bantime")"
+}
+
+f2b_plan_label() {
+  if [[ "$KEY_ACTION" == setup && "$SSH_AUTH_MODE" != key ]]; then
+    printf '关闭密码登录前：%s；之后：%s' "$(f2b_rule_text password)" "$(f2b_rule_text key)"
+  else
+    f2b_rule_text "$SSH_AUTH_MODE"
+  fi
+}
+
 render_fail2ban_config() {
-  local ignoreip="127.0.0.1/8 ::1"
+  local ignoreip="127.0.0.1/8 ::1" maxretry findtime bantime maxtime
   if [[ -n "$FAIL2BAN_IGNOREIP" ]]; then
     ignoreip+=" ${FAIL2BAN_IGNOREIP//,/ }"
   fi
+  if [[ -n "$F2B_EXTRA_IGNORE" ]]; then
+    ignoreip+=" ${F2B_EXTRA_IGNORE}"
+  fi
+  read -r maxretry findtime bantime maxtime <<< "$(f2b_ssh_profile "$SSH_AUTH_MODE")"
   cat <<EOF
 # 由 webstack-deploy 管理，重新初始化时会被覆盖。
 [DEFAULT]
@@ -1122,11 +1895,21 @@ ignoreip = ${ignoreip}
 bantime = 1h
 findtime = 10m
 maxretry = 5
+# 用 nftables 封禁：Debian 12 自带的 Fail2ban 默认使用 iptables，而系统不一定装有 iptables
+banaction = nftables-multiport
+banaction_allports = nftables-allports
 
+# SSH 规则随登录方式调整（$(ssh_auth_label)）；重复违规时封禁时长翻倍
 [sshd]
 enabled = true
 port = ${SSH_PORTS}
 backend = systemd
+mode = aggressive
+maxretry = ${maxretry}
+findtime = ${findtime}
+bantime = ${bantime}
+bantime.increment = true
+bantime.maxtime = ${maxtime}
 EOF
   if [[ -f "${F2B_FILTER_DIR}/nginx-botsearch.conf" ]]; then
     cat <<EOF
@@ -1143,20 +1926,32 @@ EOF
 
 configure_fail2ban() {
   if [[ "$CFG_FAIL2BAN" != 1 ]]; then
-    if [[ -f "$F2B_JAIL_FILE" ]]; then
-      rm -f "$F2B_JAIL_FILE"
+    if [[ -f "$F2B_JAIL_FILE" || -f "$F2B_MAIN_FILE" ]]; then
+      rm -f "$F2B_JAIL_FILE" "$F2B_MAIN_FILE"
       if systemctl is-active --quiet fail2ban 2>/dev/null; then
-        fail2ban-client reload >/dev/null 2>&1 || true
+        systemctl restart fail2ban >/dev/null 2>&1 || true
       fi
       info "已移除 webstack-deploy 的 Fail2ban 规则。"
     fi
     return 0
   fi
-  info "配置 Fail2ban：SSH（端口 ${SSH_PORTS}）和 Nginx 扫描防护"
+  info "配置 Fail2ban：SSH（端口 ${SSH_PORTS}，$(f2b_rule_text "$SSH_AUTH_MODE")）和 Nginx 扫描防护"
   if [[ ! -f "${F2B_FILTER_DIR}/nginx-botsearch.conf" ]]; then
     warn "未找到 nginx-botsearch 过滤规则，只启用 SSH 防护。"
   fi
+  apply_fail2ban
+}
+
+# 写入 Fail2ban 配置并重启（不输出提示，密钥登录设置的各阶段也会调用）
+apply_fail2ban() {
+  install_packages fail2ban python3-systemd nftables
   render_fail2ban_config | write_file "$F2B_JAIL_FILE"
+  # 封禁记录保留 4 周（默认 1 天），使间隔数天的重复违规仍能累加封禁时长
+  write_file "$F2B_MAIN_FILE" <<'EOF'
+# 由 webstack-deploy 管理
+[DEFINITION]
+dbpurgeage = 4w
+EOF
   if ! fail2ban-client -t >/dev/null 2>&1; then
     die "Fail2ban 配置检查未通过，请运行 fail2ban-client -t 查看详情。"
   fi
@@ -2067,7 +2862,7 @@ prepare_webroot() {
 ensure_base_packages() {
   local -a pkgs=(ca-certificates curl openssl iproute2 nginx certbot)
   if [[ "$CFG_FAIL2BAN" == 1 ]]; then
-    pkgs+=(fail2ban python3-systemd)
+    pkgs+=(fail2ban python3-systemd nftables)
   fi
   install_packages "${pkgs[@]}"
 }
@@ -2147,8 +2942,12 @@ show_init_plan() {
   kv "安装组件" "$components"
   kv "Swap" "$SWAP_NOTE"
   kv "SSH 端口" "$(ssh_port_label)"
+  kv "SSH 登录" "$(ssh_login_plan_label)"
+  if [[ "$KEY_ACTION" == setup ]]; then
+    kv "本地名称" "${KEY_ALIAS}（以后用 ssh ${KEY_ALIAS} 登录）"
+  fi
   if [[ "$CFG_FAIL2BAN" == 1 ]]; then
-    kv "Fail2ban" "启用"
+    kv "Fail2ban" "启用（SSH：$(f2b_plan_label)）"
   else
     kv "Fail2ban" "不启用"
   fi
@@ -2172,6 +2971,7 @@ print_init_summary() {
   fi
   kv "Swap" "$SWAP_NOTE"
   kv "SSH 端口" "$SSH_PORTS"
+  kv "SSH 登录" "$(ssh_auth_label)"
   kv "管理命令" "${BIN_DIR}/${cmd}"
   if [[ "$WANT_FIRST_SITE" != 1 ]]; then
     printf '\n以后添加网站，请运行：%s\n' "$cmd"
@@ -2191,6 +2991,7 @@ cmd_init() {
   section "系统初始化"
   collect_swap
   collect_ssh_port
+  collect_ssh_login
   collect_fail2ban
   collect_email
   decide_first_site
@@ -2215,6 +3016,7 @@ cmd_init() {
     SSH_PORT="$CURRENT_SSH_PORT"
   fi
   configure_fail2ban
+  run_ssh_key_setup
   configure_renewal
   save_config
   install_command
@@ -2224,6 +3026,7 @@ cmd_init() {
     run_add_site_steps
     print_site_summary
   fi
+  print_key_login_summary
   print_ssh_port_notice
 }
 
@@ -2306,6 +3109,7 @@ cmd_status() {
     kv "Fail2ban" "未启用"
   fi
   kv "证书自动续签" "$(service_label certbot.timer)"
+  kv "SSH" "端口 ${SSH_PORTS}，$(ssh_auth_label)"
   swap_mb="$(awk '/^SwapTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null)" || swap_mb=0
   if [[ "${swap_mb:-0}" =~ ^[1-9][0-9]*$ ]]; then kv "Swap" "${swap_mb} MB"; else kv "Swap" "无"; fi
   kv "脚本版本" "v${SCRIPT_VERSION}"
@@ -2382,6 +3186,45 @@ cmd_ssh_port() {
   print_ssh_port_notice
 }
 
+cmd_ssh_key() {
+  if ! is_initialized; then
+    die "系统尚未初始化，请先运行：bash deploy.sh"
+  fi
+  if [[ -n "$SSH_PUBKEY" ]]; then
+    validate_pubkey SSH_PUBKEY || die "SSH_PUBKEY：${VALIDATION_ERROR}"
+    set_key_info "$SSH_PUBKEY"
+  fi
+  ssh_key_supported || die "$VALIDATION_ERROR"
+  if ! can_prompt; then
+    if [[ -z "$SSH_PUBKEY" ]]; then
+      die "设置密钥登录需要在终端中交互验证；非交互模式下只能通过 SSH_PUBKEY 添加公钥。"
+    fi
+    KEY_ACTION=install
+    run_ssh_key_setup
+    return 0
+  fi
+
+  section "SSH 密钥登录"
+  kv "SSH 端口" "$CURRENT_SSH_PORT"
+  kv "当前" "$(ssh_auth_label)"
+  if [[ "$SSH_AUTH_MODE" == key ]]; then
+    printf '  已是仅密钥登录：新密钥验证成功后会加入 %s，原有的密钥保留。\n' "$AUTHORIZED_KEYS"
+  fi
+  collect_key_details
+  KEY_ACTION=setup
+
+  section "即将执行"
+  kv "SSH 登录" "$(ssh_login_plan_label)"
+  kv "本地名称" "${KEY_ALIAS}（以后用 ssh ${KEY_ALIAS} 登录）"
+  if [[ "$CFG_FAIL2BAN" == 1 ]]; then
+    kv "Fail2ban" "SSH：$(f2b_plan_label)"
+  fi
+  confirm_or_exit "确认开始？"
+
+  run_ssh_key_setup
+  print_key_login_summary
+}
+
 cmd_update() {
   local tmp remote current
   current="$(installed_version)"
@@ -2429,6 +3272,7 @@ WebStack Deploy v${SCRIPT_VERSION}：Debian 服务器初始化与网站部署
   remove <域名>     删除网站的 Nginx 配置和证书（网站文件保留）
   status            查看 Nginx、PHP-FPM、Fail2ban 等服务的状态
   ssh-port [端口]   修改 SSH 端口
+  ssh-key           设置 SSH 密钥登录（验证密钥可用后关闭密码登录）
   update            把 deploy 命令更新到最新版本
   help              显示本帮助
   version           显示版本号
@@ -2463,6 +3307,7 @@ main() {
     status) preflight status; cmd_status ;;
     remove|rm|delete) preflight remove; cmd_remove "${1:-}" ;;
     ssh-port) preflight ssh-port; cmd_ssh_port "${1:-}" ;;
+    ssh-key) preflight ssh-key; cmd_ssh_key ;;
     update) preflight update; cmd_update ;;
     -*) die "未知选项：${cmd}。运行 deploy help 查看用法。" ;;
     *.*) cmd_add "$cmd" ;;
@@ -2471,7 +3316,9 @@ main() {
 }
 
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
-trap on_interrupt INT
+trap on_interrupt INT TERM
+trap on_hangup HUP
+trap on_exit EXIT
 
 if [[ "${WEBSTACK_DEPLOY_LIB:-0}" != 1 ]]; then
   main "$@"
