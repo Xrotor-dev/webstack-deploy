@@ -117,7 +117,8 @@ ASSUME_YES=1 SITE_TYPE=proxy PROXY_TARGET=3000 deploy app.example.com
 
 ```bash
 deploy remove example.com   # 逐个删除网站（证书一并删除，网站文件保留）
-rm -f /usr/local/bin/deploy /etc/fail2ban/jail.d/99-webstack.local
+rm -f /usr/local/bin/deploy /root/www /etc/fail2ban/jail.d/99-webstack.local
+systemctl try-reload-or-restart fail2ban
 rm -rf /usr/local/lib/webstack-deploy /etc/webstack-deploy /var/lib/webstack-deploy
 rm -f /etc/nginx/sites-enabled/webstack-default /etc/nginx/sites-available/webstack-default
 rm -f /etc/nginx/snippets/webstack-*.conf /etc/nginx/conf.d/webstack.conf
