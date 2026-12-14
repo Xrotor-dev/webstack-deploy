@@ -85,7 +85,7 @@ LOG_READY=0
 TTY_STATE=""
 VALIDATION_ERROR=""
 APT_UPDATED=0
-KV_WIDTH=14
+KV_WIDTH=13
 
 OS_ID=""
 OS_VERSION=""
@@ -145,17 +145,22 @@ write_log() {
 }
 
 info() {
-  printf '%s %s\n' "$(paint "$COLOR_OUT" '1;32' '[信息]')" "$*"
+  printf '%s %s\n' "$(paint "$COLOR_OUT" '0;34' '[信息]')" "$*"
   write_log 信息 "$*"
 }
 
+ok() {
+  printf '%s %s\n' "$(paint "$COLOR_OUT" '0;32' '[完成]')" "$*"
+  write_log 完成 "$*"
+}
+
 warn() {
-  printf '%s %s\n' "$(paint "$COLOR_ERR" '1;33' '[警告]')" "$*" >&2
-  write_log 警告 "$*"
+  printf '%s %s\n' "$(paint "$COLOR_ERR" '1;33' '[注意]')" "$*" >&2
+  write_log 注意 "$*"
 }
 
 error_msg() {
-  printf '%s %s\n' "$(paint "$COLOR_ERR" '1;31' '[错误]')" "$*" >&2
+  printf '%s %s\n' "$(paint "$COLOR_ERR" '0;31' '[错误]')" "$*" >&2
   write_log 错误 "$*"
 }
 
@@ -164,9 +169,31 @@ die() {
   exit 1
 }
 
-section() {
-  printf '\n%s\n' "$(paint "$COLOR_OUT" '1' "=== $* ===")"
+step() {
+  printf '\n%s\n' "$(paint "$COLOR_OUT" '1;34' "==> $*")"
   write_log 步骤 "$*"
+}
+
+# 摘要框：frame_open 标题 [green]、frame_close [green]；底边与标题行等宽
+FRAME_WIDTH=50
+frame_open() {
+  local color=1
+  if [[ "${2:-}" == green ]]; then color='1;32'; fi
+  FRAME_WIDTH=$(( 42 + $(display_width "$1") ))
+  printf '\n%s\n' "$(paint "$COLOR_OUT" "$color" "==================== $1 ====================")"
+}
+
+frame_close() {
+  local color=1 line
+  if [[ "${1:-}" == green ]]; then color='1;32'; fi
+  printf -v line '%*s' "$FRAME_WIDTH" ''
+  printf '%s\n' "$(paint "$COLOR_OUT" "$color" "${line// /=}")"
+}
+
+banner() {
+  printf '\n%s\n' "$(paint "$COLOR_OUT" 1 "==============================================================")"
+  printf '%s\n' "$(paint "$COLOR_OUT" 1 "   $1")"
+  printf '%s\n' "$(paint "$COLOR_OUT" 1 "==============================================================")"
 }
 
 init_log() {
@@ -192,8 +219,12 @@ pad() {
   printf '%s%*s' "$text" $(( width > current ? width - current : 0 )) ''
 }
 
+# 摘要中的一行：名称对齐到 KV_WIDTH 列，后接「: 值」
 kv() {
-  printf '  %s%s\n' "$(pad "$1" "$KV_WIDTH")" "$2"
+  local width="$KV_WIDTH" current
+  current="$(display_width "$1")"
+  if (( current >= width )); then width=$(( current + 1 )); fi
+  printf '  %s: %s\n' "$(pad "$1" "$width")" "$2"
 }
 
 trim() {
@@ -263,7 +294,7 @@ can_prompt() {
 read_tty() {
   # read_tty <变量名> <提示>
   local __answer
-  printf '%s' "$2" >/dev/tty
+  printf '%s %s' "$(paint "$COLOR_OUT" 1 '?')" "$2" >/dev/tty
   if ! IFS= read -r __answer </dev/tty; then
     printf '\n' >/dev/tty
     die "无法读取终端输入。"
@@ -280,7 +311,7 @@ ask_yes_no() {
     return 0
   fi
   while true; do
-    read_tty __reply "${__question} [${__hint}] "
+    read_tty __reply "${__question} [${__hint}]: "
     if [[ -z "$__reply" ]]; then __reply="$__default"; fi
     case "${__reply,,}" in
       y|yes|是) printf -v "$__var" '1'; return 0 ;;
@@ -336,9 +367,9 @@ resolve_value() {
   fi
   while true; do
     if [[ -n "$__default" ]]; then
-      read_tty __input "${__prompt} [${__default}]："
+      read_tty __input "${__prompt} [默认: ${__default}]: "
     else
-      read_tty __input "${__prompt}："
+      read_tty __input "${__prompt}: "
     fi
     printf -v "$__var" '%s' "${__input:-$__default}"
     if "$__check" "$__var"; then
@@ -758,12 +789,12 @@ collect_swap() {
   if [[ -n "$SWAP_SIZE" ]]; then
     validate_swap_size SWAP_SIZE || die "$VALIDATION_ERROR"
   elif can_prompt; then
-    section "Swap"
+    printf '\n  Swap：\n'
     kv "内存" "${MEM_TOTAL_MB} MB"
     kv "磁盘可用" "${DISK_AVAIL_MB} MB"
     kv "当前 Swap" "无"
     kv "建议大小" "${RECOMMENDED_SWAP_MB} MB"
-    resolve_value SWAP_SIZE "请输入 Swap 大小（单位 MB，可写 2G；输入 0 表示不创建）" "$RECOMMENDED_SWAP_MB" validate_swap_size
+    resolve_value SWAP_SIZE "Swap 大小（MB，可写 2G；0 表示不创建）" "$RECOMMENDED_SWAP_MB" validate_swap_size
   else
     SWAP_SIZE="$RECOMMENDED_SWAP_MB"
   fi
@@ -807,7 +838,7 @@ collect_email() {
   if [[ "$LE_EMAIL_PRESET" == 1 ]] || ! can_prompt; then
     validate_email LE_EMAIL || die "$VALIDATION_ERROR"
   else
-    printf '\n%s\n' "Let's Encrypt 自 2025 年 6 月起已不再发送证书到期提醒，邮箱可以留空。" >/dev/tty
+    printf '  %s\n' "Let's Encrypt 自 2025 年 6 月起已不再发送证书到期提醒，邮箱可以留空。" >/dev/tty
     resolve_value LE_EMAIL "Let's Encrypt 邮箱（可选，直接回车跳过）" "$CFG_LE_EMAIL" validate_email 1
   fi
   CFG_LE_EMAIL="$LE_EMAIL"
@@ -843,7 +874,7 @@ ensure_www_shortcut() {
     warn "${WWW_LINK} 已存在且不是软链接，未创建 WinSCP 快捷入口。"
   else
     ln -s "$WWW_BASE" "$WWW_LINK"
-    info "已创建快捷入口：${WWW_LINK} → ${WWW_BASE}"
+    ok "已创建快捷入口：${WWW_LINK} → ${WWW_BASE}"
   fi
 }
 
@@ -902,7 +933,7 @@ configure_nginx_jail() {
     return 0
   fi
   reload_fail2ban
-  info "已启用 Fail2ban 的 Nginx 扫描防护。"
+  ok "已启用 Fail2ban 的 Nginx 扫描防护。"
 }
 
 # 添加网站后重新加载，使新网站的访问日志生效
@@ -1018,12 +1049,15 @@ $(emit_listen "80 default_server")
     }
 }
 EOF
-  # ssl_reject_handshake 需要 nginx 1.19.4 及以上
+  # ssl_reject_handshake 需要 nginx 1.19.4 及以上。nginx 1.25.1 之前 http2 是 listen 参数，
+  # 同一端口的各 listen 须一致（网站使用 443 ssl http2），否则 nginx 提示 protocol options redefined
   if version_ge "$NGINX_VERSION" 1.19.4; then
+    local https_listen="443 ssl default_server"
+    if ! version_ge "$NGINX_VERSION" 1.25.1; then https_listen="443 ssl http2 default_server"; fi
     cat <<EOF
 
 server {
-$(emit_listen "443 ssl default_server")
+$(emit_listen "$https_listen")
     server_name _;
     ssl_reject_handshake on;
 }
@@ -1046,7 +1080,7 @@ ensure_default_server() {
   fi
   if nginx_test 2>/dev/null; then
     if [[ "$removed_debian" == 1 ]]; then
-      info "已停用 Nginx 自带的欢迎页（原配置仍保留在 ${NGINX_SITES_AVAILABLE}/default）。"
+      ok "已停用 Nginx 自带的欢迎页（原配置仍保留在 ${NGINX_SITES_AVAILABLE}/default）。"
     fi
     return 0
   fi
@@ -1464,24 +1498,28 @@ install_php() {
 # DNS 检查
 # ---------------------------------------------------------------------------
 detect_public_ip() {
-  # detect_public_ip <4|6>
+  # detect_public_ip <4|6>；多个来源依次尝试，4.ipw.cn、6.ipw.cn、myip.ipip.net 在中国大陆可用
   local ip url
   local -a urls
   if [[ "$1" == 4 ]]; then
-    urls=(https://api.ipify.org https://ifconfig.me/ip)
+    urls=(https://api.ipify.org https://4.ipw.cn https://myip.ipip.net https://ifconfig.me/ip)
   else
-    urls=(https://api6.ipify.org https://ifconfig.me/ip)
+    urls=(https://api6.ipify.org https://6.ipw.cn https://ifconfig.me/ip)
   fi
   for url in "${urls[@]}"; do
-    ip="$(curl -fsS "-$1" --max-time 8 "$url" 2>/dev/null)" || ip=""
-    ip="$(trim "$ip")"
-    if [[ "$1" == 4 && "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-      printf '%s' "$ip"
-      return 0
-    fi
-    if [[ "$1" == 6 && "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
-      printf '%s' "${ip,,}"
-      return 0
+    ip="$(curl -fsS "-$1" --connect-timeout 3 --max-time 5 "$url" 2>/dev/null)" || ip=""
+    if [[ "$1" == 4 ]]; then
+      ip="$(grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' <<< "$ip" | head -n 1)" || ip=""
+      if [[ -n "$ip" ]]; then
+        printf '%s' "$ip"
+        return 0
+      fi
+    else
+      ip="$(trim "$ip")"
+      if [[ "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
+        printf '%s' "${ip,,}"
+        return 0
+      fi
     fi
   done
   return 0
@@ -1726,14 +1764,14 @@ collect_site_type() {
     proxy) default=3 ;;
   esac
   if [[ -z "$SITE_TYPE" ]] && can_prompt; then
-    printf '\n网站类型：\n  1) 静态网站（HTML、CSS、JS）\n  2) PHP 网站\n  3) 反向代理（转发到本机端口，例如 Node.js 或 Docker 应用）\n' >/dev/tty
+    printf '\n  网站类型：\n    1) 静态网站（HTML、CSS、JS）\n    2) PHP 网站\n    3) 反向代理（转发到本机端口，例如 Node.js 或 Docker 应用）\n' >/dev/tty
   fi
-  resolve_value SITE_TYPE "请选择网站类型" "$default" validate_site_type
+  resolve_value SITE_TYPE "请选择" "$default" validate_site_type
 }
 
 collect_site_settings() {
-  section "网站设置"
-  resolve_value DOMAIN "请输入域名（例如 example.com）" "" validate_domain
+  step "网站设置"
+  resolve_value DOMAIN "域名（例如 example.com）" "" validate_domain
   set_site_paths
   check_existing_site
   collect_www
@@ -1742,7 +1780,7 @@ collect_site_settings() {
   case "$SITE_TYPE" in
     proxy)
       WEBROOT=""
-      resolve_value PROXY_TARGET "请输入后端地址（端口号或 IP:端口，例如 3000）" "$META_PROXY" validate_proxy_target
+      resolve_value PROXY_TARGET "后端地址（端口号或 IP:端口，例如 3000）" "$META_PROXY" validate_proxy_target
       ;;
     static|php)
       PROXY_TARGET=""
@@ -1813,7 +1851,7 @@ prepare_webroot() {
   fi
   install -d -m 0755 -o www-data -g www-data "$WEBROOT"
   WEBROOT_CREATED=1
-  info "已创建网站目录：${WEBROOT}"
+  ok "已创建网站目录：${WEBROOT}"
 }
 
 ensure_base_packages() {
@@ -1821,7 +1859,7 @@ ensure_base_packages() {
 }
 
 run_add_site_steps() {
-  section "添加网站：${DOMAIN}"
+  step "添加网站：${DOMAIN}"
   ensure_base_packages
   if [[ "$DNS_CHECKED" != 1 ]]; then
     DNS_DEFERRED=1
@@ -1843,7 +1881,7 @@ run_add_site_steps() {
 print_site_summary() {
   local cmd
   cmd="$(command_name)"
-  section "网站添加完成"
+  frame_open "网站添加完成" green
   kv "网站地址" "https://${DOMAIN}"
   if [[ "$WITH_WWW" == 1 ]]; then
     kv "www 跳转" "https://www.${DOMAIN} → https://${DOMAIN}"
@@ -1858,37 +1896,39 @@ print_site_summary() {
     warn "当前是测试证书，浏览器会提示不安全。确认流程无误后，不带 LE_STAGING 重新添加即可换成正式证书。"
   fi
 
-  printf '\n下一步：\n'
+  printf '\n  下一步：\n'
   case "$SITE_TYPE" in
     static|php)
-      printf '  把网站文件上传到 %s（上传前访问网站会显示 403）。\n' "$WEBROOT"
+      printf '  - 把网站文件上传到 %s（上传前访问网站会显示 403）\n' "$WEBROOT"
       if [[ -L "$WWW_LINK" && "$WEBROOT" == "${WWW_BASE}/"* ]]; then
-        printf '  使用 WinSCP 时可以直接打开 %s/%s。\n' "$WWW_LINK" "${WEBROOT#"${WWW_BASE}"/}"
+        printf '  - 使用 WinSCP 时可以直接打开 %s/%s\n' "$WWW_LINK" "${WEBROOT#"${WWW_BASE}"/}"
       fi
       ;;
     proxy)
-      printf '  确认后端服务正在 %s 上运行，否则访问网站会返回 502。\n' "$PROXY_TARGET"
+      printf '  - 确认后端服务正在 %s 上运行，否则访问网站会返回 502\n' "$PROXY_TARGET"
       ;;
   esac
   if [[ "$SITE_TYPE" == php ]]; then
-    printf '  PHP 以 www-data 用户运行；程序需要写入文件时，请执行：chown -R www-data:www-data %s\n' "$WEBROOT"
+    printf '  - PHP 以 www-data 用户运行；程序需要写入文件时，执行：\n'
+    printf '      %s\n' "chown -R www-data:www-data ${WEBROOT}"
   fi
 
-  printf '\n常用命令：\n'
-  printf '  %-30s %s\n' "${cmd}" "添加网站"
-  printf '  %-30s %s\n' "${cmd} list" "查看已添加的网站"
-  printf '  %-30s %s\n' "${cmd} status" "查看服务状态"
+  printf '\n  常用命令：\n'
+  printf '      %-30s %s\n' "${cmd}" "添加网站"
+  printf '      %-30s %s\n' "${cmd} list" "查看已添加的网站"
+  printf '      %-30s %s\n' "${cmd} status" "查看服务状态"
   if [[ "$SITE_TYPE" == php ]]; then
-    printf '  %-30s %s\n' "systemctl status php${PHP_VERSION}-fpm" "查看 PHP-FPM 状态"
+    printf '      %-30s %s\n' "systemctl status php${PHP_VERSION}-fpm" "查看 PHP-FPM 状态"
   fi
-  printf '  %-30s %s\n' "certbot certificates" "查看证书详情"
+  printf '      %-30s %s\n' "certbot certificates" "查看证书详情"
+  frame_close green
 }
 
 # ---------------------------------------------------------------------------
 # 命令：init
 # ---------------------------------------------------------------------------
 show_init_plan() {
-  section "即将执行"
+  frame_open "配置摘要"
   kv "安装组件" "Nginx、Certbot"
   kv "Swap" "$SWAP_NOTE"
   kv "证书邮箱" "${CFG_LE_EMAIL:-不填写}"
@@ -1896,20 +1936,22 @@ show_init_plan() {
     printf '\n  初始化完成后添加网站：\n'
     show_site_plan
   fi
+  frame_close
 }
 
 print_init_summary() {
   local cmd
   cmd="$(command_name)"
-  section "初始化完成"
+  frame_open "初始化完成" green
   kv "Nginx" "$(service_label nginx)"
   kv "证书自动续签" "$(service_label certbot.timer)"
-  kv "Nginx 扫描防护" "$(nginx_jail_label)"
+  kv "扫描防护" "$(nginx_jail_label)"
   kv "Swap" "$SWAP_NOTE"
   kv "管理命令" "${BIN_DIR}/${cmd}"
   if [[ "$WANT_FIRST_SITE" != 1 ]]; then
-    printf '\n以后添加网站，请运行：%s\n' "$cmd"
+    printf '\n  以后添加网站，请运行：%s\n' "$cmd"
   fi
+  frame_close green
 }
 
 cmd_init() {
@@ -1922,7 +1964,10 @@ cmd_init() {
     warn "系统已经初始化过（${CONFIG_FILE}）。重新初始化会重新应用 Swap、Nginx 公共配置等设置，已添加的网站不受影响。"
   fi
 
-  section "系统初始化"
+  banner "WebStack Deploy：服务器初始化"
+  echo
+  echo "按回车使用默认值。确认配置摘要之前不会修改系统。"
+  step "系统初始化"
   collect_swap
   collect_email
   decide_first_site
@@ -1933,7 +1978,7 @@ cmd_init() {
   show_init_plan
   confirm_or_exit "确认开始？"
 
-  section "安装与配置"
+  step "安装与配置"
   configure_swap
   ensure_base_packages
   ensure_www_shortcut
@@ -1969,9 +2014,11 @@ cmd_add() {
   fi
   validate_email LE_EMAIL || die "$VALIDATION_ERROR"
 
+  banner "WebStack Deploy：添加网站"
   collect_site_settings
-  section "即将添加网站"
+  frame_open "配置摘要"
   show_site_plan
+  frame_close
   confirm_or_exit "确认添加？"
 
   run_add_site_steps
@@ -2005,7 +2052,7 @@ cmd_list() {
     if (( ${#name} + 2 > width )); then width=$(( ${#name} + 2 )); fi
   done
 
-  section "已添加的网站"
+  step "已添加的网站"
   if (( ${#names[@]} == 0 )); then
     printf '  还没有添加任何网站。运行 %s 添加。\n' "$(command_name)"
     return 0
@@ -2018,14 +2065,14 @@ cmd_list() {
 
 cmd_status() {
   local unit swap_mb
-  section "服务状态"
+  step "服务状态"
   kv "Nginx" "$(service_label nginx)"
   while read -r unit _; do
     if [[ "$unit" =~ ^php([0-9.]+)-fpm\.service$ ]]; then
       kv "PHP-FPM ${BASH_REMATCH[1]}" "$(service_label "$unit")"
     fi
   done < <(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null || true)
-  kv "Nginx 扫描防护" "$(nginx_jail_label)"
+  kv "扫描防护" "$(nginx_jail_label)"
   kv "证书自动续签" "$(service_label certbot.timer)"
   swap_mb="$(awk '/^SwapTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null)" || swap_mb=0
   if [[ "${swap_mb:-0}" =~ ^[1-9][0-9]*$ ]]; then kv "Swap" "${swap_mb} MB"; else kv "Swap" "无"; fi
@@ -2049,10 +2096,11 @@ cmd_remove() {
   load_site_meta "$SITE_CONF"
   root="$META_ROOT"
 
-  section "删除网站：${DOMAIN}"
+  frame_open "删除网站：${DOMAIN}"
   if [[ "$has_conf" == 1 ]]; then kv "Nginx 配置" "删除（自动备份到 ${BACKUP_DIR}）"; fi
   if [[ "$has_cert" == 1 ]]; then kv "证书" "删除"; fi
   if [[ -n "$root" ]]; then kv "网站文件" "${root}（保留，不会删除）"; fi
+  frame_close
   if ! confirm_risky "确认删除 ${DOMAIN}？"; then
     info "已取消。"
     exit 0
@@ -2070,7 +2118,7 @@ cmd_remove() {
   if [[ "$has_cert" == 1 ]]; then
     certbot delete --cert-name "$DOMAIN" --non-interactive
   fi
-  info "已删除 ${DOMAIN}。"
+  ok "已删除 ${DOMAIN}。"
   if [[ -n "$root" && -d "$root" ]]; then
     info "网站文件仍保留在 ${root}，确认不再需要后可以手动删除。"
   fi
@@ -2091,20 +2139,21 @@ cmd_update() {
     die "下载的文件不是有效的脚本，已放弃更新。"
   fi
   remote="$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)"$/\1/p' "$tmp" | head -n 1)" || remote=""
-  if [[ -z "$remote" ]]; then
+  if [[ -z "$remote" ]] || ! grep -q '^PROJECT_URL="https://github.com/Xrotor-dev/webstack-deploy"$' "$tmp"; then
     rm -f "$tmp"
-    die "无法识别下载文件的版本号，已放弃更新。"
+    die "下载的文件不是 webstack-deploy 脚本，已放弃更新。"
   fi
-  if version_ge "$current" "$remote"; then
+  # 版本号固定不变，按文件内容判断是否有更新
+  if [[ -f "$INSTALLED_SCRIPT" ]] && cmp -s "$tmp" "$INSTALLED_SCRIPT"; then
     rm -f "$tmp"
-    info "已是最新版本（v${current}）。"
+    ok "已是最新版本（v${current}）。"
     return 0
   fi
   install_file_atomic "$tmp" "$INSTALLED_SCRIPT" 0755
   rm -f "$tmp"
   SCRIPT_SOURCE="$INSTALLED_SCRIPT"
   install_command
-  info "已从 v${current} 更新到 v${remote}。"
+  ok "已更新到最新版本（v${remote}）。"
 }
 
 usage() {
@@ -2143,7 +2192,7 @@ main() {
     '')
       if is_initialized; then
         if [[ ! "$SCRIPT_SOURCE" -ef "$INSTALLED_SCRIPT" ]]; then
-          info "系统已经初始化，进入添加网站流程（如需重新初始化，请运行 deploy init）。"
+          info "系统已经初始化，进入添加网站流程（如需重新初始化，请运行 $(command_name) init）。"
         fi
         cmd_add
       else
