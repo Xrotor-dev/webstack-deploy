@@ -49,7 +49,7 @@ deploy example.com  # 直接指定域名
 - 申请证书前检查 A / AAAA 记录；使用 CDN 代理时 IP 不一致是正常的
 - 网站目录默认为 `/var/www/域名`，属于 `www-data`
 - PHP 需要写入文件时执行 `chown -R www-data:www-data /var/www/域名`
-- 重新添加同一域名会覆盖 Nginx 配置，旧配置自动备份；已有证书继续使用
+- 重新添加同一域名会覆盖 Nginx 配置（覆盖前自动备份），已有证书继续使用
 
 Nginx 默认设置：拒绝直接用 IP 或未添加的域名访问；禁止访问隐藏文件（如 `.git`、`.env`）；只启用 TLS 1.2 / 1.3。
 
